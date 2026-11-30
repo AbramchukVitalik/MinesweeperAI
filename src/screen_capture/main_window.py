@@ -18,9 +18,9 @@ from config import (
     WINDOW_HEIGHT
 )
 
-from src.screen_capture import ScreenCapture
-from src.image_viewer import ImageViewer
-from src.frame_processor import FrameProcessor
+from src.screen_capture.screen_capture import ScreenCapture
+from src.screen_capture.image_viewer import ImageViewer
+from src.screen_capture.frame_processor import FrameProcessor
 
 
 class MinesweeperWindow(QMainWindow):
