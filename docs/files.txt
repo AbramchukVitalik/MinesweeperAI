@@ -1,0 +1,13 @@
+Модуль	Файл	Задача
+Screen Capture	src/screen_capture.py	Захват экрана
+Board Detector	src/board_detector.py	Поиск игрового поля и его границ
+Grid Extractor	src/grid_extractor.py	Разделение поля на клетки
+Cell Classifier	src/cell_classifier.py	Классификация состояния клеток
+Solver	src/solver.py	Анализ игрового поля
+Mouse Controller	src/mouse_controller.py	Автоматическое управление мышью
+
+Дополнительно:
+- src/game_state.py — хранение состояния поля.
+- src/game_detector.py — распознавание победы, поражения, перезапуска.
+- main.py — объединение всех модулей.
+- config.py — настройки программы.
