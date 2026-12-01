@@ -1,6 +1,7 @@
-# src/board_detection/board_detection_window.py
 
 import time
+import cv2
+import numpy as np
 
 from PyQt6.QtWidgets import QMainWindow, QScrollArea
 from PyQt6.QtGui import QPixmap
@@ -31,6 +32,7 @@ from src.cell_classifier.cell_classifier import CellClassifier
 class BoardDetectionWindow(QMainWindow):
 
     def __init__(self):
+
         super().__init__()
 
         self.setWindowTitle(
@@ -42,7 +44,10 @@ class BoardDetectionWindow(QMainWindow):
             WINDOW_HEIGHT
         )
 
-        # Геометрия текущего поля
+        # ----------------------------------------------------
+        # BOARD
+        # ----------------------------------------------------
+
         self.board_rows = 9
         self.board_cols = 9
 
@@ -55,39 +60,76 @@ class BoardDetectionWindow(QMainWindow):
 
         self.cell_viewer = None
 
+        # ----------------------------------------------------
+        # CLASSIFICATION
+        # ----------------------------------------------------
+
         self.last_classification_time = 0.0
-        self.classification_interval = 0.25
+
+        # Интервал проверки кадров
+        self.classification_interval = 0.10
+
+        # Допустимое изменение изображения клетки
+        self.signature_threshold = 3.0
 
         self.last_extracted = []
         self.last_predictions = []
         self.last_matrix = []
 
-        # Захват экрана
+        # Кэш:
+        # {(row, col): {
+        #     signature: np.ndarray,
+        #     prediction: dict
+        # }}
+        self.cell_cache = {}
+
+        # ----------------------------------------------------
+        # SCREEN CAPTURE
+        # ----------------------------------------------------
+
         self.capture = ScreenCapture(
             monitor_index=MONITOR_INDEX,
             region=CAPTURE_REGION
         )
 
-        # Детектор
+        # ----------------------------------------------------
+        # DETECTOR
+        # ----------------------------------------------------
+
         self.board_detector = BoardDetector(
             board_rows=self.board_rows,
             board_cols=self.board_cols
         )
 
-        # Извлечение клеток
+        # ----------------------------------------------------
+        # GRID EXTRACTOR
+        # ----------------------------------------------------
+
         self.grid_extractor = GridExtractor(
             margin_ratio=0.12
         )
 
-        # Классификатор
+        # ----------------------------------------------------
+        # CLASSIFIER
+        # ----------------------------------------------------
+
         self.cell_classifier = CellClassifier()
 
-        # Обработка кадров
+        # ----------------------------------------------------
+        # FRAME PROCESSOR
+        # ----------------------------------------------------
+
         self.frame_processor = FrameProcessor()
 
-        # Область просмотра
+        # ----------------------------------------------------
+        # VIEW
+        # ----------------------------------------------------
+
         self.scroll_area = QScrollArea()
-        self.scroll_area.setWidgetResizable(False)
+
+        self.scroll_area.setWidgetResizable(
+            False
+        )
 
         self.scroll_area.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
@@ -113,7 +155,10 @@ class BoardDetectionWindow(QMainWindow):
             self.scroll_area
         )
 
-        # Таймер
+        # ----------------------------------------------------
+        # TIMER
+        # ----------------------------------------------------
+
         self.timer = QTimer(self)
 
         self.timer.timeout.connect(
@@ -138,7 +183,175 @@ class BoardDetectionWindow(QMainWindow):
         print("G: cell viewer")
         print("Esc: cancel")
 
-    # Обновление кадра
+    # ========================================================
+    # CLASSIFY CHANGED CELLS
+    # ========================================================
+
+    def classify_changed_cells(self, extracted):
+
+        if not extracted:
+            return []
+
+        changed_cells = []
+        changed_signatures = {}
+
+        # ----------------------------------------------------
+        # CHECK SIGNATURES
+        # ----------------------------------------------------
+
+        for cell in extracted:
+
+            key = (
+                cell["row"],
+                cell["col"]
+            )
+
+            image = cell.get(
+                "inner",
+                cell.get("full")
+            )
+
+            signature = (
+                self.grid_extractor.create_signature(
+                    image
+                )
+            )
+
+            if signature is None:
+                continue
+
+            cached = self.cell_cache.get(key)
+
+            changed = True
+
+            if cached is not None:
+
+                old_signature = (
+                    cached["signature"]
+                )
+
+                difference = cv2.absdiff(
+                    signature,
+                    old_signature
+                )
+
+                mean_difference = float(
+                    difference.mean()
+                )
+
+                # ------------------------------------------------
+                # IMAGE UNCHANGED
+                # ------------------------------------------------
+
+                if (
+                    mean_difference
+                    <= self.signature_threshold
+                    and cached["prediction"]["label"]
+                    != "unknown"
+                ):
+
+                    changed = False
+
+            if changed:
+
+                changed_cells.append(
+                    cell
+                )
+
+                changed_signatures[key] = (
+                    signature
+                )
+
+        # ----------------------------------------------------
+        # CLASSIFY ONLY CHANGED CELLS
+        # ----------------------------------------------------
+
+        if changed_cells:
+
+            new_predictions = (
+                self.cell_classifier.classify_grid(
+                    changed_cells
+                )
+            )
+
+            for cell, prediction in zip(
+                changed_cells,
+                new_predictions
+            ):
+
+                key = (
+                    cell["row"],
+                    cell["col"]
+                )
+
+                self.cell_cache[key] = {
+
+                    "signature": (
+                        changed_signatures[key]
+                    ),
+
+                    "prediction": (
+                        prediction.copy()
+                    )
+
+                }
+
+            print(
+                f"[Recognition] "
+                f"{len(changed_cells)} changed cells "
+                f"classified"
+            )
+
+        # ----------------------------------------------------
+        # BUILD COMPLETE PREDICTIONS FROM CACHE
+        # ----------------------------------------------------
+
+        predictions = []
+
+        for cell in extracted:
+
+            key = (
+                cell["row"],
+                cell["col"]
+            )
+
+            cached = self.cell_cache.get(key)
+
+            if cached is None:
+
+                predictions.append({
+
+                    "row": cell["row"],
+                    "col": cell["col"],
+                    "label": "unknown",
+                    "confidence": 0.0
+
+                })
+
+            else:
+
+                prediction = (
+                    cached["prediction"].copy()
+                )
+
+                prediction["row"] = (
+                    cell["row"]
+                )
+
+                prediction["col"] = (
+                    cell["col"]
+                )
+
+                predictions.append(
+                    prediction
+                )
+
+        return predictions
+
+    # ========================================================
+    # UPDATE FRAME
+    # ========================================================
+
     def update_frame(self):
 
         frame = self.capture.capture()
@@ -148,7 +361,10 @@ class BoardDetectionWindow(QMainWindow):
 
         self.latest_frame = frame.copy()
 
-        # Автоматическое обнаружение
+        # ----------------------------------------------------
+        # AUTO DETECTION
+        # ----------------------------------------------------
+
         if (
             self.last_detection is None
             and not self.manual_selection_active
@@ -161,8 +377,10 @@ class BoardDetectionWindow(QMainWindow):
                 >= self.detection_interval
             ):
 
-                detection = self.board_detector.detect(
-                    frame
+                detection = (
+                    self.board_detector.detect(
+                        frame
+                    )
                 )
 
                 self.last_detection_time = now
@@ -179,19 +397,23 @@ class BoardDetectionWindow(QMainWindow):
                         "R: выделить | C: сброс | G: клетки"
                     )
 
+        # ----------------------------------------------------
+        # GRID
+        # ----------------------------------------------------
+
         extracted = []
 
         if self.last_detection is not None:
 
-            # Извлекаем клетки
-            extracted = self.grid_extractor.extract(
-                frame,
-                self.last_detection
+            extracted = (
+                self.grid_extractor.extract(
+                    frame,
+                    self.last_detection
+                )
             )
 
             self.last_extracted = extracted
 
-            # Рисуем сетку
             self.board_detector.draw_detection(
                 frame,
                 self.last_detection
@@ -202,7 +424,10 @@ class BoardDetectionWindow(QMainWindow):
                 extracted
             )
 
-            # Классификация
+            # ------------------------------------------------
+            # CLASSIFICATION
+            # ------------------------------------------------
+
             now = time.time()
 
             if (
@@ -211,7 +436,7 @@ class BoardDetectionWindow(QMainWindow):
             ):
 
                 self.last_predictions = (
-                    self.cell_classifier.classify_grid(
+                    self.classify_changed_cells(
                         extracted
                     )
                 )
@@ -226,7 +451,10 @@ class BoardDetectionWindow(QMainWindow):
 
                 self.last_classification_time = now
 
-            # Обновление Cell Viewer
+            # ------------------------------------------------
+            # CELL VIEWER
+            # ------------------------------------------------
+
             if (
                 self.cell_viewer is not None
                 and self.cell_viewer.isVisible()
@@ -238,7 +466,10 @@ class BoardDetectionWindow(QMainWindow):
                     use_inner=True
                 )
 
-        # Отображение
+        # ----------------------------------------------------
+        # DISPLAY
+        # ----------------------------------------------------
+
         image = self.frame_processor.process(
             frame
         )
@@ -251,7 +482,10 @@ class BoardDetectionWindow(QMainWindow):
             pixmap
         )
 
-    # Установка новой геометрии поля
+    # ========================================================
+    # SET DETECTION
+    # ========================================================
+
     def set_detection(self, detection):
 
         self.last_detection = detection
@@ -265,23 +499,30 @@ class BoardDetectionWindow(QMainWindow):
         self.last_predictions = []
         self.last_matrix = []
 
-        # Если Viewer открыт, пересоздаём его,
-        # когда размер сетки изменился
+        # Reset recognition cache
+        self.cell_cache.clear()
+
         if (
             self.cell_viewer is not None
             and self.cell_viewer.isVisible()
         ):
 
             if (
-                self.cell_viewer.rows != self.board_rows
-                or self.cell_viewer.cols != self.board_cols
+                self.cell_viewer.rows
+                != self.board_rows
+                or self.cell_viewer.cols
+                != self.board_cols
             ):
 
                 self.cell_viewer.close()
                 self.cell_viewer = None
 
-    # Завершение ручного выделения
+    # ========================================================
+    # MANUAL SELECTION FINISHED
+    # ========================================================
+
     def on_selection_finished(self, roi):
+
         self.manual_selection_active = False
 
         if self.latest_frame is None:
@@ -298,9 +539,11 @@ class BoardDetectionWindow(QMainWindow):
         )
 
         if not ok:
+
             self.statusBar().showMessage(
                 "Выделение отменено"
             )
+
             return
 
         cols, ok = QInputDialog.getInt(
@@ -314,16 +557,20 @@ class BoardDetectionWindow(QMainWindow):
         )
 
         if not ok:
+
             self.statusBar().showMessage(
                 "Выделение отменено"
             )
+
             return
 
-        detection = self.board_detector.set_manual_roi(
-            roi,
-            self.latest_frame.shape,
-            rows=rows,
-            cols=cols
+        detection = (
+            self.board_detector.set_manual_roi(
+                roi,
+                self.latest_frame.shape,
+                rows=rows,
+                cols=cols
+            )
         )
 
         if detection is None:
@@ -339,7 +586,8 @@ class BoardDetectionWindow(QMainWindow):
         )
 
         self.statusBar().showMessage(
-            f"Сетка установлена: {rows}x{cols} | G: клетки"
+            f"Сетка установлена: "
+            f"{rows}x{cols} | G: клетки"
         )
 
         print(
@@ -347,7 +595,10 @@ class BoardDetectionWindow(QMainWindow):
             detection["bbox"]
         )
 
-    # Ручное выделение
+    # ========================================================
+    # MANUAL SELECTION
+    # ========================================================
+
     def start_manual_selection(self):
 
         self.manual_selection_active = True
@@ -360,7 +611,10 @@ class BoardDetectionWindow(QMainWindow):
             "Выдели поле мышью | Esc: отмена"
         )
 
-    # Сброс сетки
+    # ========================================================
+    # CLEAR DETECTION
+    # ========================================================
+
     def clear_detection(self):
 
         self.last_detection = None
@@ -381,6 +635,8 @@ class BoardDetectionWindow(QMainWindow):
         self.last_predictions = []
         self.last_matrix = []
 
+        self.cell_cache.clear()
+
         if (
             self.cell_viewer is not None
             and self.cell_viewer.isVisible()
@@ -396,7 +652,10 @@ class BoardDetectionWindow(QMainWindow):
 
         print("Grid cleared.")
 
-    # Отмена выделения
+    # ========================================================
+    # CANCEL SELECTION
+    # ========================================================
+
     def cancel_manual_selection(self):
 
         self.manual_selection_active = False
@@ -407,7 +666,10 @@ class BoardDetectionWindow(QMainWindow):
             "Выделение отменено"
         )
 
-    # Открытие Cell Viewer
+    # ========================================================
+    # CELL VIEWER
+    # ========================================================
+
     def toggle_cell_viewer(self):
 
         if (
@@ -446,7 +708,10 @@ class BoardDetectionWindow(QMainWindow):
                 use_inner=True
             )
 
-    # Горячие клавиши
+    # ========================================================
+    # KEYBOARD
+    # ========================================================
+
     def keyPressEvent(self, event):
 
         key = event.key()
@@ -475,7 +740,10 @@ class BoardDetectionWindow(QMainWindow):
 
         super().keyPressEvent(event)
 
-    # Закрытие
+    # ========================================================
+    # CLOSE
+    # ========================================================
+
     def closeEvent(self, event):
 
         self.timer.stop()

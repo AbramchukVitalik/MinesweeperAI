@@ -1,3 +1,4 @@
+
 import cv2
 import torch
 import numpy as np
@@ -23,6 +24,8 @@ MODEL_PATH = (
 
 DEFAULT_IMAGE_SIZE = 64
 DEFAULT_CONFIDENCE_THRESHOLD = 0.50
+
+BATCH_SIZE = 256
 
 
 # ============================================================
@@ -55,11 +58,8 @@ class CellClassifier:
         )
 
         self.model = None
-
         self.classes = []
-
         self.image_size = DEFAULT_IMAGE_SIZE
-
         self.is_loaded = False
 
         self.load_model()
@@ -78,7 +78,6 @@ class CellClassifier:
             )
 
             self.is_loaded = False
-
             return False
 
         try:
@@ -98,7 +97,6 @@ class CellClassifier:
                 )
             )
 
-            # Проверяем соответствие меток
             unknown_classes = [
                 name for name in self.classes
                 if name not in self.labels
@@ -107,7 +105,8 @@ class CellClassifier:
             if unknown_classes:
 
                 raise ValueError(
-                    f"Unknown classes in model: {unknown_classes}"
+                    f"Unknown classes in model: "
+                    f"{unknown_classes}"
                 )
 
             self.model = MinesweeperCNN(
@@ -119,6 +118,30 @@ class CellClassifier:
             )
 
             self.model.eval()
+
+            # ------------------------------------------------
+            # CPU OPTIMIZATION
+            # ------------------------------------------------
+
+            if self.device.type == "cpu":
+
+                torch.set_num_threads(
+                    min(
+                        4,
+                        max(
+                            1,
+                            torch.get_num_threads()
+                        )
+                    )
+                )
+
+            # ------------------------------------------------
+            # CUDA OPTIMIZATION
+            # ------------------------------------------------
+
+            if self.device.type == "cuda":
+
+                torch.backends.cudnn.benchmark = True
 
             self.is_loaded = True
 
@@ -155,7 +178,8 @@ class CellClassifier:
             self.is_loaded = False
 
             print(
-                f"[CellClassifier] Loading error: {error}"
+                f"[CellClassifier] Loading error: "
+                f"{error}"
             )
 
             return False
@@ -171,8 +195,11 @@ class CellClassifier:
             or not isinstance(cell_image, np.ndarray)
             or cell_image.size == 0
         ):
-
             return None
+
+        # ----------------------------------------------------
+        # COLOR CONVERSION
+        # ----------------------------------------------------
 
         if cell_image.ndim == 2:
 
@@ -205,6 +232,10 @@ class CellClassifier:
 
             return None
 
+        # ----------------------------------------------------
+        # RESIZE
+        # ----------------------------------------------------
+
         image = cv2.resize(
             image,
             (
@@ -214,12 +245,18 @@ class CellClassifier:
             interpolation=cv2.INTER_AREA
         )
 
+        # ----------------------------------------------------
+        # NORMALIZATION
+        # ----------------------------------------------------
+
         image = image.astype(
             np.float32
-        ) / 255.0
+        )
 
-        # Нормализация должна совпадать с обучением
-        image = (image - 0.5) / 0.5
+        image *= (1.0 / 255.0)
+
+        image -= 0.5
+        image *= 2.0
 
         # HWC -> CHW
         image = np.transpose(
@@ -227,11 +264,185 @@ class CellClassifier:
             (2, 0, 1)
         )
 
-        tensor = torch.from_numpy(
-            np.ascontiguousarray(image)
+        return np.ascontiguousarray(
+            image,
+            dtype=np.float32
         )
 
-        return tensor.unsqueeze(0).to(self.device)
+    # ========================================================
+    # PREPROCESS BATCH
+    # ========================================================
+
+    def preprocess_batch(self, images):
+
+        tensors = []
+        valid_indices = []
+
+        for index, image in enumerate(images):
+
+            try:
+
+                processed = self.preprocess(
+                    image
+                )
+
+                if processed is None:
+                    continue
+
+                tensors.append(
+                    processed
+                )
+
+                valid_indices.append(
+                    index
+                )
+
+            except Exception:
+                continue
+
+        if not tensors:
+
+            return None, []
+
+        batch = np.stack(
+            tensors,
+            axis=0
+        )
+
+        return batch, valid_indices
+
+    # ========================================================
+    # CLASSIFY BATCH
+    # ========================================================
+
+    def classify_batch(self, images):
+
+        if not images:
+
+            return []
+
+        results = [
+            self._result("unknown", 0.0)
+            for _ in images
+        ]
+
+        if not self.is_loaded or self.model is None:
+
+            return results
+
+        # ----------------------------------------------------
+        # PREPROCESS
+        # ----------------------------------------------------
+
+        batch_array, valid_indices = (
+            self.preprocess_batch(images)
+        )
+
+        if batch_array is None:
+            return results
+
+        # ----------------------------------------------------
+        # INFERENCE
+        # ----------------------------------------------------
+
+        try:
+
+            for start in range(
+                0,
+                len(valid_indices),
+                BATCH_SIZE
+            ):
+
+                end = start + BATCH_SIZE
+
+                batch_numpy = batch_array[
+                    start:end
+                ]
+
+                batch = torch.from_numpy(
+                    batch_numpy
+                ).to(self.device)
+
+                with torch.inference_mode():
+
+                    outputs = self.model(
+                        batch
+                    )
+
+                    probabilities = torch.softmax(
+                        outputs,
+                        dim=1
+                    )
+
+                    confidences, predictions = (
+                        probabilities.max(
+                            dim=1
+                        )
+                    )
+
+                confidences = (
+                    confidences.cpu().numpy()
+                )
+
+                predictions = (
+                    predictions.cpu().numpy()
+                )
+
+                # ------------------------------------------------
+                # SAVE RESULTS
+                # ------------------------------------------------
+
+                for local_index in range(
+                    len(predictions)
+                ):
+
+                    original_index = (
+                        valid_indices[
+                            start + local_index
+                        ]
+                    )
+
+                    confidence = float(
+                        confidences[local_index]
+                    )
+
+                    class_index = int(
+                        predictions[local_index]
+                    )
+
+                    label = self.classes[
+                        class_index
+                    ]
+
+                    if (
+                        confidence
+                        < self.confidence_threshold
+                    ):
+
+                        results[original_index] = (
+                            self._result(
+                                "unknown",
+                                confidence
+                            )
+                        )
+
+                    else:
+
+                        results[original_index] = (
+                            self._result(
+                                label,
+                                confidence
+                            )
+                        )
+
+        except Exception as error:
+
+            print(
+                f"[CellClassifier] Batch error: "
+                f"{error}"
+            )
+
+        return results
 
     # ========================================================
     # CLASSIFY ONE CELL
@@ -239,84 +450,9 @@ class CellClassifier:
 
     def classify(self, cell_image):
 
-        if (
-            cell_image is None
-            or not isinstance(cell_image, np.ndarray)
-            or cell_image.size == 0
-        ):
-
-            return self._result(
-                "unknown",
-                0.0
-            )
-
-        if not self.is_loaded or self.model is None:
-
-            return self._result(
-                "unknown",
-                0.0
-            )
-
-        try:
-
-            tensor = self.preprocess(
-                cell_image
-            )
-
-            if tensor is None:
-
-                return self._result(
-                    "unknown",
-                    0.0
-                )
-
-            with torch.inference_mode():
-
-                outputs = self.model(
-                    tensor
-                )
-
-                probabilities = torch.softmax(
-                    outputs,
-                    dim=1
-                )
-
-                confidence, prediction = probabilities.max(
-                    dim=1
-                )
-
-            confidence = float(
-                confidence.item()
-            )
-
-            class_index = int(
-                prediction.item()
-            )
-
-            label = self.classes[class_index]
-
-            if confidence < self.confidence_threshold:
-
-                return self._result(
-                    "unknown",
-                    confidence
-                )
-
-            return self._result(
-                label,
-                confidence
-            )
-
-        except Exception as error:
-
-            print(
-                f"[CellClassifier] Classification error: {error}"
-            )
-
-            return self._result(
-                "unknown",
-                0.0
-            )
+        return self.classify_batch(
+            [cell_image]
+        )[0]
 
     # ========================================================
     # CLASSIFY GRID
@@ -324,23 +460,31 @@ class CellClassifier:
 
     def classify_grid(self, extracted):
 
-        results = []
+        if not extracted:
+            return []
 
-        for cell in extracted:
-
-            image = cell.get(
+        images = [
+            cell.get(
                 "inner",
                 cell.get("full")
             )
+            for cell in extracted
+        ]
 
-            prediction = self.classify(
-                image
-            )
+        predictions = self.classify_batch(
+            images
+        )
+
+        results = []
+
+        for cell, prediction in zip(
+            extracted,
+            predictions
+        ):
 
             prediction.update({
 
                 "row": cell["row"],
-
                 "col": cell["col"]
 
             })
@@ -377,7 +521,9 @@ class CellClassifier:
                 and 0 <= col < cols
             ):
 
-                matrix[row][col] = prediction["label"]
+                matrix[row][col] = (
+                    prediction["label"]
+                )
 
         return matrix
 
@@ -400,23 +546,27 @@ class CellClassifier:
             return []
 
         if not self.is_loaded or self.model is None:
-
             return []
 
         try:
 
-            tensor = self.preprocess(
-                cell_image
+            batch_array, valid_indices = (
+                self.preprocess_batch(
+                    [cell_image]
+                )
             )
 
-            if tensor is None:
-
+            if batch_array is None:
                 return []
+
+            batch = torch.from_numpy(
+                batch_array
+            ).to(self.device)
 
             with torch.inference_mode():
 
                 outputs = self.model(
-                    tensor
+                    batch
                 )
 
                 probabilities = torch.softmax(
@@ -463,7 +613,8 @@ class CellClassifier:
         except Exception as error:
 
             print(
-                f"[CellClassifier] Top-K error: {error}"
+                f"[CellClassifier] Top-K error: "
+                f"{error}"
             )
 
             return []

@@ -1,6 +1,5 @@
-# src/grid_extractor/grid_extractor.py
-
 import cv2
+import numpy as np
 
 
 class GridExtractor:
@@ -14,6 +13,10 @@ class GridExtractor:
                 0.45
             )
         )
+
+    # ========================================================
+    # EXTRACT
+    # ========================================================
 
     def extract(
         self,
@@ -35,7 +38,6 @@ class GridExtractor:
             w = int(cell["w"])
             h = int(cell["h"])
 
-            # Ограничиваем клетку границами кадра
             x1 = max(0, x)
             y1 = max(0, y)
 
@@ -53,7 +55,6 @@ class GridExtractor:
             if full.size == 0:
                 continue
 
-            # Внутренний crop без части границ
             margin_x = int(
                 full.shape[1] * self.margin_ratio
             )
@@ -77,17 +78,59 @@ class GridExtractor:
                 inner = full.copy()
 
             extracted.append({
+
                 "row": cell["row"],
                 "col": cell["col"],
+
                 "x": x1,
                 "y": y1,
+
                 "w": x2 - x1,
                 "h": y2 - y1,
+
                 "full": full,
                 "inner": inner
+
             })
 
         return extracted
+
+    # ========================================================
+    # COMPACT IMAGE FOR COMPARISON
+    # ========================================================
+
+    def create_signature(self, image):
+
+        if (
+            image is None
+            or not isinstance(image, np.ndarray)
+            or image.size == 0
+        ):
+            return None
+
+        if image.ndim == 3:
+
+            gray = cv2.cvtColor(
+                image,
+                cv2.COLOR_BGR2GRAY
+            )
+
+        else:
+
+            gray = image
+
+        # Сжатое изображение для сравнения
+        signature = cv2.resize(
+            gray,
+            (16, 16),
+            interpolation=cv2.INTER_AREA
+        )
+
+        return signature
+
+    # ========================================================
+    # DRAW
+    # ========================================================
 
     def draw_extracted(
         self,
@@ -102,7 +145,6 @@ class GridExtractor:
             w = cell["w"]
             h = cell["h"]
 
-            # Магenta
             cv2.rectangle(
                 frame,
                 (x, y),
@@ -112,4 +154,3 @@ class GridExtractor:
             )
 
         return frame
-    
